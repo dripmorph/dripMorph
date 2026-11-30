@@ -89,12 +89,18 @@ serve(async (req: Request) => {
 
     // ── Parse Request Body ───────────────────────────────────────────────────
     console.log('[moderate-image] Step: parsing request body');
-    let imageUrl: string;
+    let imageUrl: string | undefined;
+    let imageBase64: string | undefined;
+    let imageMimeType: string = 'image/jpeg';
     try {
       const body = await req.json();
       imageUrl = body?.image_url;
-      if (!imageUrl || typeof imageUrl !== 'string') {
-        throw new Error('image_url is required and must be a string');
+      imageBase64 = body?.image_base64;
+      if (body?.mime_type && typeof body.mime_type === 'string') {
+        imageMimeType = body.mime_type.split(';')[0].trim();
+      }
+      if (!imageUrl && !imageBase64) {
+        throw new Error('Either image_base64 or image_url is required');
       }
     } catch (err) {
       console.error('[moderate-image] Body parse error:', err.message, err.stack);
@@ -103,39 +109,49 @@ serve(async (req: Request) => {
         headers: { ...CORS_HEADERS, 'Content-Type': 'application/json' },
       });
     }
-    console.log('[moderate-image] image_url:', imageUrl);
 
-    // ── Fetch image bytes ────────────────────────────────────────────────────
-    console.log('[moderate-image] Step: fetching image bytes from URL');
-    let imageBase64: string;
-    let imageMimeType: string;
-    try {
-      const imgResponse = await fetch(imageUrl);
-      console.log('[moderate-image] Image fetch status:', imgResponse.status, imgResponse.statusText);
-      if (!imgResponse.ok) {
-        throw new Error(`Could not fetch image: HTTP ${imgResponse.status} ${imgResponse.statusText}`);
+    if (imageBase64) {
+      // Direct base64 provided — strip data URI prefix if present
+      console.log('[moderate-image] Using directly provided image_base64');
+      if (imageBase64.includes('base64,')) {
+        const parts = imageBase64.split('base64,');
+        if (parts[0].includes(':') && parts[0].includes(';')) {
+          imageMimeType = parts[0].split(':')[1].split(';')[0].trim();
+        }
+        imageBase64 = parts[1];
       }
-      const contentType = imgResponse.headers.get('content-type') ?? 'image/jpeg';
-      imageMimeType = contentType.split(';')[0].trim();
-      console.log('[moderate-image] Image MIME type:', imageMimeType);
-      const arrayBuffer = await imgResponse.arrayBuffer();
-      console.log('[moderate-image] Image size (bytes):', arrayBuffer.byteLength);
+      console.log('[moderate-image] Base64 length:', imageBase64.length, 'MIME:', imageMimeType);
+    } else {
+      // ── Fetch image bytes from imageUrl ─────────────────────────────────────
+      console.log('[moderate-image] Step: fetching image bytes from URL:', imageUrl);
+      try {
+        const imgResponse = await fetch(imageUrl!);
+        console.log('[moderate-image] Image fetch status:', imgResponse.status, imgResponse.statusText);
+        if (!imgResponse.ok) {
+          throw new Error(`Could not fetch image: HTTP ${imgResponse.status} ${imgResponse.statusText}`);
+        }
+        const contentType = imgResponse.headers.get('content-type') ?? 'image/jpeg';
+        imageMimeType = contentType.split(';')[0].trim();
+        console.log('[moderate-image] Image MIME type:', imageMimeType);
+        const arrayBuffer = await imgResponse.arrayBuffer();
+        console.log('[moderate-image] Image size (bytes):', arrayBuffer.byteLength);
 
-      // Chunked conversion to avoid "Maximum call stack size exceeded" on large images
-      const bytes = new Uint8Array(arrayBuffer);
-      let binary = '';
-      const CHUNK_SIZE = 8192;
-      for (let i = 0; i < bytes.length; i += CHUNK_SIZE) {
-        binary += String.fromCharCode(...bytes.subarray(i, i + CHUNK_SIZE));
+        // Chunked conversion to avoid "Maximum call stack size exceeded" on large images
+        const bytes = new Uint8Array(arrayBuffer);
+        let binary = '';
+        const CHUNK_SIZE = 8192;
+        for (let i = 0; i < bytes.length; i += CHUNK_SIZE) {
+          binary += String.fromCharCode(...bytes.subarray(i, i + CHUNK_SIZE));
+        }
+        imageBase64 = btoa(binary);
+        console.log('[moderate-image] Base64 encoding done, length:', imageBase64.length);
+      } catch (err) {
+        console.error('DETAILED ERROR:', err.message, err.stack);
+        return new Response(JSON.stringify({ error: `Failed to fetch image: ${err.message}` }), {
+          status: 400,
+          headers: { ...CORS_HEADERS, 'Content-Type': 'application/json' },
+        });
       }
-      imageBase64 = btoa(binary);
-      console.log('[moderate-image] Base64 encoding done, length:', imageBase64.length);
-    } catch (err) {
-      console.error('DETAILED ERROR:', err.message, err.stack);
-      return new Response(JSON.stringify({ error: `Failed to fetch image: ${err.message}` }), {
-        status: 400,
-        headers: { ...CORS_HEADERS, 'Content-Type': 'application/json' },
-      });
     }
 
     // ── Gemini API call ──────────────────────────────────────────────────────

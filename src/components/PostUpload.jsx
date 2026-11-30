@@ -14,7 +14,6 @@ import {
 
 // Pipeline step labels shown during the scan animation
 const PIPELINE_STEPS = [
-  { key: 'uploading',   label: 'Uploading photo...' },
   { key: 'moderating', label: 'Running content check...' },
   { key: 'rating',     label: 'AI analyzing your look...' },
 ];
@@ -192,14 +191,9 @@ export default function PostUpload({ showToast, onPostCreated }) {
     setAiGeneratedError(null);
 
     try {
-      // ── Step 1: Upload to Supabase Storage ──────────────────────────────────
-      setPipelineStep('uploading');
-      const publicUrl = await uploadOutfitImage(selectedFile, user.id);
-      setUploadedUrl(publicUrl);
-
-      // ── Step 2: Moderation check ─────────────────────────────────────────────
+      // ── Step 1: Moderation check (Direct base64 / blob — zero storage upload) ──
       setPipelineStep('moderating');
-      const moderationResult = await moderateImage(publicUrl);
+      const moderationResult = await moderateImage(selectedFile);
 
       if (!moderationResult.is_appropriate) {
         setAnalysisError(
@@ -210,10 +204,10 @@ export default function PostUpload({ showToast, onPostCreated }) {
         return;
       }
 
-      // ── Step 3: AI Rating ────────────────────────────────────────────────────
+      // ── Step 2: AI Rating (Direct base64 / blob — zero storage upload) ──────
       setPipelineStep('rating');
       showToast('DripMorph AI is analyzing your look...');
-      const rating = await rateOutfit(publicUrl, user.id);
+      const rating = await rateOutfit(selectedFile, user.id);
 
       // Record this rating timestamp for the 20-minute / 2-pic cooldown
       recordRatingTimestamp(user.id);
@@ -318,8 +312,9 @@ export default function PostUpload({ showToast, onPostCreated }) {
       showToast('Please sign in to post your fit.');
       return;
     }
-    if (!uploadedUrl || !analysisResult?._raw) {
-      console.warn('[PostUpload] handlePostSubmit BLOCKED: Missing uploadedUrl or analysisResult._raw', {
+    if ((!uploadedUrl && !selectedFile) || !analysisResult?._raw) {
+      console.warn('[PostUpload] handlePostSubmit BLOCKED: Missing image or analysisResult._raw', {
+        hasFile: Boolean(selectedFile),
         uploadedUrl,
         analysisResult
       });
@@ -339,6 +334,15 @@ export default function PostUpload({ showToast, onPostCreated }) {
         return;
       }
 
+      // Step 1: Upload to Supabase Storage ONLY now upon publishing!
+      let finalImageUrl = uploadedUrl;
+      if (!finalImageUrl) {
+        console.log('[PostUpload] Uploading image to storage upon publish...');
+        showToast('Saving your outfit photo...');
+        finalImageUrl = await uploadOutfitImage(selectedFile, user.id);
+        setUploadedUrl(finalImageUrl);
+      }
+
       console.log('[PostUpload] Calling publishOutfit()...');
       const validTaggedItems = enableTagging
         ? taggedItems.filter(item => item && item.name && item.name.trim() !== '')
@@ -346,7 +350,7 @@ export default function PostUpload({ showToast, onPostCreated }) {
 
       const outfit = await publishOutfit({
         userId: user.id,
-        imageUrl: uploadedUrl,
+        imageUrl: finalImageUrl,
         imageFile: selectedFile,
         city: user.city || null,
         caption: caption || null,
@@ -364,7 +368,7 @@ export default function PostUpload({ showToast, onPostCreated }) {
         price: item.price || '$0.00',
         brand: item.category || 'Uncategorized',
         link: item.link || '',
-        image: uploadedUrl,
+        image: finalImageUrl,
       }));
 
       if (onPostCreated) {
@@ -376,8 +380,8 @@ export default function PostUpload({ showToast, onPostCreated }) {
           user_avatar: user.avatar || '',
           avatar: user.avatar || '',
           location: user.city || '',
-          image_url: uploadedUrl,
-          image: uploadedUrl,
+          image_url: finalImageUrl,
+          image: finalImageUrl,
           score: aiScoreStr,
           aiScore: aiScoreStr,
           likes_count: 0,

@@ -141,14 +141,54 @@ export async function uploadAvatarImage(file, userId) {
   return urlData.publicUrl;
 }
 
+// ── Helper: Convert File/Blob to base64 ──────────────────────────────────────
+/**
+ * Converts a File or Blob into base64 and mime type.
+ * Returns { image_base64: string, mime_type: string }
+ */
+export async function fileToBase64(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const dataUrl = reader.result;
+      if (typeof dataUrl !== 'string') {
+        return reject(new Error('Failed to read image as base64 string'));
+      }
+      const parts = dataUrl.split('base64,');
+      let mime = file.type || 'image/jpeg';
+      if (parts[0].includes(':') && parts[0].includes(';')) {
+        mime = parts[0].split(':')[1].split(';')[0];
+      }
+      resolve({ image_base64: parts[1], mime_type: mime });
+    };
+    reader.onerror = (err) => reject(err);
+    reader.readAsDataURL(file);
+  });
+}
+
 // ── 2. Moderate image ─────────────────────────────────────────────────────────
 /**
  * Calls the moderate-image Edge Function.
+ * Accepts a public URL string, File/Blob, or { image_base64, mime_type }.
  * Returns { is_appropriate: boolean, reason: string }
  * Throws on network/server errors.
  */
-export async function moderateImage(imageUrl) {
+export async function moderateImage(imageInput) {
   const token = await getAccessToken();
+
+  let bodyPayload = {};
+  if (typeof imageInput === 'string' && (imageInput.startsWith('http://') || imageInput.startsWith('https://'))) {
+    bodyPayload = { image_url: imageInput };
+  } else if (imageInput instanceof Blob || (typeof File !== 'undefined' && imageInput instanceof File)) {
+    const { image_base64, mime_type } = await fileToBase64(imageInput);
+    bodyPayload = { image_base64, mime_type };
+  } else if (typeof imageInput === 'object' && imageInput !== null && (imageInput.image_base64 || imageInput.image_url)) {
+    bodyPayload = imageInput;
+  } else if (typeof imageInput === 'string' && imageInput.length > 0) {
+    bodyPayload = { image_base64: imageInput };
+  } else {
+    throw new Error('Invalid image provided for moderation');
+  }
 
   let response;
   try {
@@ -158,7 +198,7 @@ export async function moderateImage(imageUrl) {
         'Content-Type': 'application/json',
         Authorization: `Bearer ${token}`,
       },
-      body: JSON.stringify({ image_url: imageUrl }),
+      body: JSON.stringify(bodyPayload),
     });
   } catch {
     throw new Error('Network error during content check. Please try again.');
@@ -287,14 +327,29 @@ export function setServerRatingCooldown(userId, retryAfterSeconds) {
 // ── 3. Rate outfit ────────────────────────────────────────────────────────────
 /**
  * Calls the rate-outfit Edge Function.
+ * Accepts a public URL string, File/Blob, or { image_base64, mime_type }.
  * Returns the full rating object or throws a typed error.
  *
  * Throws { code: 'RATE_LIMITED' } on 429 so callers can surface a specific message.
  * Throws { code: 'AI_GENERATED', ai_generated_confidence } on 422 so callers can
  *   show a rejection message and return the user to the upload step.
  */
-export async function rateOutfit(imageUrl, userId = null) {
+export async function rateOutfit(imageInput, userId = null) {
   const token = await getAccessToken();
+
+  let bodyPayload = {};
+  if (typeof imageInput === 'string' && (imageInput.startsWith('http://') || imageInput.startsWith('https://'))) {
+    bodyPayload = { image_url: imageInput };
+  } else if (imageInput instanceof Blob || (typeof File !== 'undefined' && imageInput instanceof File)) {
+    const { image_base64, mime_type } = await fileToBase64(imageInput);
+    bodyPayload = { image_base64, mime_type };
+  } else if (typeof imageInput === 'object' && imageInput !== null && (imageInput.image_base64 || imageInput.image_url)) {
+    bodyPayload = imageInput;
+  } else if (typeof imageInput === 'string' && imageInput.length > 0) {
+    bodyPayload = { image_base64: imageInput };
+  } else {
+    throw new Error('Invalid image provided for rating');
+  }
 
   let response;
   try {
@@ -304,7 +359,7 @@ export async function rateOutfit(imageUrl, userId = null) {
         'Content-Type': 'application/json',
         Authorization: `Bearer ${token}`,
       },
-      body: JSON.stringify({ image_url: imageUrl }),
+      body: JSON.stringify(bodyPayload),
     });
   } catch {
     throw new Error('Network error during rating. Please try again.');
