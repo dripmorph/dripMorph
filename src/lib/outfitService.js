@@ -166,6 +166,64 @@ export async function fileToBase64(file) {
   });
 }
 
+/**
+ * Scales an image file or blob to fit within maxDimension (1024px) without cropping,
+ * logs image dimensions once to confirm the model receives the full photo,
+ * and returns { image_base64, mime_type }.
+ */
+export async function scaleAndConvertToBase64(file, maxDimension = 1024) {
+  if (typeof window === 'undefined' || typeof document === 'undefined') {
+    return fileToBase64(file);
+  }
+
+  return new Promise((resolve) => {
+    const img = new Image();
+    const objectUrl = URL.createObjectURL(file);
+
+    img.onload = () => {
+      URL.revokeObjectURL(objectUrl);
+      const origW = img.naturalWidth || img.width;
+      const origH = img.naturalHeight || img.height;
+
+      let targetW = origW;
+      let targetH = origH;
+
+      if (targetW > maxDimension || targetH > maxDimension) {
+        if (targetW >= targetH) {
+          targetH = Math.round((targetH * maxDimension) / targetW);
+          targetW = maxDimension;
+        } else {
+          targetW = Math.round((targetW * maxDimension) / targetH);
+          targetH = maxDimension;
+        }
+      }
+
+      console.log(`[outfitService] Scaling full image for AI rating: ${targetW}x${targetH} (original: ${origW}x${origH}, aspect ratio preserved, no crop)`);
+
+      const canvas = document.createElement('canvas');
+      canvas.width = targetW;
+      canvas.height = targetH;
+      const ctx = canvas.getContext('2d');
+      ctx.imageSmoothingEnabled = true;
+      ctx.imageSmoothingQuality = 'high';
+      ctx.drawImage(img, 0, 0, targetW, targetH);
+
+      const mimeType = 'image/jpeg';
+      const dataUrl = canvas.toDataURL(mimeType, 0.88);
+      const parts = dataUrl.split('base64,');
+      resolve({ image_base64: parts[1], mime_type: mimeType });
+    };
+
+    img.onerror = () => {
+      URL.revokeObjectURL(objectUrl);
+      console.warn('[outfitService] Image scaling fallback to raw fileToBase64');
+      fileToBase64(file).then(resolve);
+    };
+
+    img.src = objectUrl;
+  });
+}
+
 // ── 2. Moderate image ─────────────────────────────────────────────────────────
 /**
  * Calls the moderate-image Edge Function.
@@ -180,7 +238,7 @@ export async function moderateImage(imageInput) {
   if (typeof imageInput === 'string' && (imageInput.startsWith('http://') || imageInput.startsWith('https://'))) {
     bodyPayload = { image_url: imageInput };
   } else if (imageInput instanceof Blob || (typeof File !== 'undefined' && imageInput instanceof File)) {
-    const { image_base64, mime_type } = await fileToBase64(imageInput);
+    const { image_base64, mime_type } = await scaleAndConvertToBase64(imageInput, 1024);
     bodyPayload = { image_base64, mime_type };
   } else if (typeof imageInput === 'object' && imageInput !== null && (imageInput.image_base64 || imageInput.image_url)) {
     bodyPayload = imageInput;
@@ -341,7 +399,7 @@ export async function rateOutfit(imageInput, userId = null) {
   if (typeof imageInput === 'string' && (imageInput.startsWith('http://') || imageInput.startsWith('https://'))) {
     bodyPayload = { image_url: imageInput };
   } else if (imageInput instanceof Blob || (typeof File !== 'undefined' && imageInput instanceof File)) {
-    const { image_base64, mime_type } = await fileToBase64(imageInput);
+    const { image_base64, mime_type } = await scaleAndConvertToBase64(imageInput, 1024);
     bodyPayload = { image_base64, mime_type };
   } else if (typeof imageInput === 'object' && imageInput !== null && (imageInput.image_base64 || imageInput.image_url)) {
     bodyPayload = imageInput;
@@ -388,14 +446,22 @@ export async function rateOutfit(imageInput, userId = null) {
   }
 
   if (response.status === 422) {
-    // AI-generated image detected — parse the confidence level out of the body
-    let confidence = 'unknown';
+    let body = {};
     try {
-      const body = await response.json();
-      confidence = body?.ai_generated_confidence ?? 'unknown';
+      body = await response.json();
     } catch { /* ignore parse failures */ }
+
+    if (body?.error === 'photo_not_assessable') {
+      const err = new Error(
+        body?.message || 'This photo could not be reliably assessed. Please upload a clearer photo showing more of your outfit.'
+      );
+      err.code = 'NOT_ASSESSABLE';
+      throw err;
+    }
+
+    const confidence = body?.ai_generated_confidence ?? 'unknown';
     const err = new Error(
-      'This image appears to be AI-generated and can\'t be rated or published. Please upload a real photo of your outfit.',
+      body?.message || 'This image appears to be AI-generated and can\'t be rated or published. Please upload a real photo of your outfit.'
     );
     err.code = 'AI_GENERATED';
     err.ai_generated_confidence = confidence;
@@ -570,9 +636,9 @@ export async function publishOutfit({ userId, imageUrl, imageHash, imageFile, ci
   if (rating) {
     const ratingPayload = {
       outfit_id: outfit.id,
-      color_harmony_score: rating.color_harmony?.score ?? rating.color_harmony ?? 8,
-      silhouette_proportions_score: rating.silhouette_proportions?.score ?? rating.silhouette_proportions ?? 8,
-      coherence_styling_score: rating.coherence_styling?.score ?? rating.coherence_styling ?? 8,
+      color_harmony_score: rating.color_harmony?.score ?? (typeof rating.color_harmony === 'number' ? rating.color_harmony : null),
+      silhouette_proportions_score: rating.silhouette_proportions?.score ?? (typeof rating.silhouette_proportions === 'number' ? rating.silhouette_proportions : null),
+      coherence_styling_score: rating.coherence_styling?.score ?? (typeof rating.coherence_styling === 'number' ? rating.coherence_styling : null),
       overall_score: rating.overall ?? 8.0,
       improvement_tip: rating.improvement_tip || null,
     };

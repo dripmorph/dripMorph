@@ -681,7 +681,7 @@ export default function PostUpload({ showToast, onPostCreated }) {
                   <div className="category-progress-track">
                     <div
                       className="category-progress-fill"
-                      style={{ width: `${cat.score * 10}%` }}
+                      style={{ width: !isNaN(Number(cat.score)) ? `${Number(cat.score) * 10}%` : '0%' }}
                     />
                   </div>
                   {cat.comment ? (

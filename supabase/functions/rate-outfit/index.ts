@@ -21,53 +21,63 @@ const CORS_HEADERS = {
   'Access-Control-Allow-Methods': 'POST, OPTIONS',
 };
 
-const RATING_SYSTEM_PROMPT = `You are DripMorph's outfit rater. You rate ONE outfit photo honestly but constructively. Never mock, never comment on body, face or skin. Judge clothes only.
+const RATING_SYSTEM_PROMPT = `You are DripMorph's outfit rater. You look at ONE photo of a person's outfit and rate the CLOTHES, not the person.
 
-STEP 0 - AI IMAGE CHECK
-If the image looks AI-generated, return {"rejected": true, "reason": "ai_generated"} and nothing else.
+STEP 0 - AI IMAGE CHECK (do this first)
+If the image looks AI-generated or synthetic, return only: { "ai_generated": true } and stop. Otherwise continue with "ai_generated": false.
 
-STEP 1 - VISIBILITY
-Decide how much of the outfit is visible:
-- "full": head to shoes visible
-- "partial": cut off at waist/thigh/knee, or footwear not visible
-- "upper_only": torso and above only
+WHAT TO JUDGE
+- Judge only the clothing, styling and accessories: garments, fit, color, layering, shoes, accessories.
+- Never judge body shape, weight, face, skin, or attractiveness. Never body-shame.
+- Ignore photo quality, lighting, color cast, filters, background and location. Score the clothes only.
+- Identify the outfit type/style archetype (e.g. Casual Chic, Old Money, Streetwear, Formal, Ethnic, Smart Casual, Athleisure, Y2K, Minimalist).
 
-STEP 2 - SCORE THE VISIBLE OUTFIT (1.0 to 10.0, one decimal)
-Judge the fit of the VISIBLE garments first: shoulders, sleeves, length, drape, layering. A well-fitted visible outfit must still score well.
-- color_harmony: palette, contrast, tone matching, accessories
-- silhouette_proportions: fit, shape, balance of what is visible
-- coherence_styling: does it feel like one intentional look (occasion, layering, accessories, grooming of the outfit)
+CATEGORIES (score each 1.0-10.0, one decimal)
+1. color_harmony - how well colors, tones and prints work together.
+2. silhouette_proportions - fit and balance of the visible garments (shoulders, sleeves, waist, length of what you can see).
+3. coherence_styling - does the outfit feel intentional: pieces that belong together, accessories, finishing details.
 
-SCORING CALIBRATION (important):
-- Score like a friendly but honest stylist, not a harsh judge.
-- Most intentional, put-together outfits should land 6.0-7.5.
-- Reserve below 5.0 for outfits with clear clashes, poor fit, or no visible effort.
-- 5.0 = "average, nothing wrong but nothing intentional".
-- Give credit for: layering, tonal/monochrome palettes, good accessories,
-  intentional proportions (e.g. wide trousers with a fitted top), and confident styling.
-- Pose, lighting and photo quality must NOT lower the score.
-- Do not subtract points for minimalism. Simple and clean outfits can score 7+.
-- 9.0+ stays reserved for truly exceptional outfits.
-- The weakest category drives the improvement_tip, but keep the tone encouraging
-  and non-mocking. Never body-shame.
-- Reference: black knit + white shirt layered + wide trousers + watch = ~6.5-7.0.
+SCORING ANCHORS (apply to every category)
+- 8.5-10: Intentional, distinctive, well-fitted. Clear styling decisions. Rare.
+- 7.0-8.4: Polished and well-fitted, with at least one deliberate styling choice.
+- 5.5-6.9: Put together and flattering, but plain or safe.
+- 4.0-5.4: Wearable but unstyled, dated, or with visible fit/fabric issues (e.g. boxy or shiny blazer with a busy shirt, a basic tee or polo with jeans and no styling).
+- Below 4.0: Clashing colors or clearly poor fit.
+"Nothing clashes" alone does NOT earn above 5.5. Reward intent, not the absence of mistakes. Use the full range; do not cluster scores around 6-7. 9.0+ is reserved for exceptional looks.
 
-STEP 3 - VISIBILITY DEDUCTION (apply after Step 2)
-- full: no deduction
-- partial: silhouette_proportions -0.8, coherence_styling -0.3
-- upper_only: silhouette_proportions -1.5, coherence_styling -0.5
-Never push a category below 4.0 because of this deduction alone.
-Do not invent or assume what the hidden lower half looks like.
+REFERENCE EXAMPLES (for calibration only, never mention them)
+- Black floral bodycon dress with sheer sleeves and gold bangles, monochrome palette, upper body and thigh visible: color 7.5, silhouette 6.3, coherence 6.7.
+- Burgundy shiny boxy blazer over a busy patterned shirt with dark trousers and boots: about 5.0-5.5.
+- Black printed polo, light jeans, black sneakers, no accessories or layering: about 4.5-5.0.
 
-STEP 4 - OVERALL
-overall = average of the three final category scores, rounded to 1 decimal.
+CONFIDENCE RULES
+For EACH category return { "score": number | null, "confidence": "high" | "medium" | "low" }.
+- Score only what is visible.
+- If the photo does not show enough to judge a category at all, return score: null and confidence: "low". Do NOT guess a low number.
+- A partly visible outfit (cut off at knees or thighs, no shoes visible, but the torso and most of the garment are visible) is still assessable: score it normally, use confidence "medium", and mention the limitation in improvement_tip.
+- NEVER lower a score because part of the outfit is not visible. Missing information lowers confidence, not the score.
 
-STEP 5 - FEEDBACK
-- style_archetype: dominant style archetype (e.g. Classic Streetwear, Minimalist, Old Money, Techwear, Smart Casual, Y2K/Cyberpunk, Preppy, Grunge, Athleisure, etc.)
-- summary: 1-2 honest, non-mocking sentences about the look.
-- improvement_tip: tied to the lowest-scoring category. Name the exact garment, the exact change, and why it helps. If visibility is not "full", the tip must also ask the user to post a full-body photo (pants and shoes visible) for a fairer rating.
+SILHOUETTE & PROPORTIONS RULES
+- Judge fit through the visible shoulders, torso, sleeves, waist, and the visible part of the garment.
+- If the outfit is partly cropped, score what you can see as representative. Go below 5.0 only for visible problems: poor fit, bunching, clashing proportions, or a length issue you can actually see.
+- A suggestion like "a full-length photo with footwear would help" belongs in improvement_tip, never in the score.
 
-OUTPUT: return ONLY valid JSON matching the schema, no markdown, no extra text.`;
+OUTPUT TEXT
+- summary: 1-2 sentences, specific to this outfit (name the garments, colors, accessories). Honest but never mocking.
+- improvement_tip: tied to the LOWEST-scoring assessable category. Name the exact garment, the exact change, and why it helps. Keep it constructive. If something was not visible, add a short note on what photo would let you judge better.
+- style_archetype: one best-match label from the list above.
+
+RETURN ONLY valid JSON, no markdown, no extra text:
+{
+  "ai_generated": false,
+  "color_harmony": { "score": 0.0, "confidence": "high" },
+  "silhouette_proportions": { "score": 0.0, "confidence": "high" },
+  "coherence_styling": { "score": 0.0, "confidence": "high" },
+  "style_archetype": "",
+  "summary": "",
+  "improvement_tip": ""
+}
+Do NOT return an overall score. The server computes it.`;
 
 serve(async (req: Request) => {
   // Handle CORS preflight
@@ -268,59 +278,8 @@ serve(async (req: Request) => {
         },
       ],
       generationConfig: {
-        temperature: 0,
-        topK: 1,
-        topP: 0,
-        seed: 42,
-        thinkingConfig: { thinkingBudget: 0 },
+        temperature: 0.4,
         responseMimeType: 'application/json',
-        responseSchema: {
-          type: 'OBJECT',
-          properties: {
-            rejected: {
-              type: 'BOOLEAN',
-              description: 'True if image is AI-generated, false otherwise.',
-            },
-            reason: {
-              type: 'STRING',
-              description: 'Reason if rejected is true (e.g. ai_generated).',
-            },
-            visibility: {
-              type: 'STRING',
-              enum: ['full', 'partial', 'upper_only'],
-              description: 'Visibility level of the outfit: full, partial, or upper_only.',
-            },
-            style_archetype: {
-              type: 'STRING',
-              description: 'Dominant style archetype (e.g. Classic Streetwear, Minimalist, Old Money, etc.).',
-            },
-            color_harmony: {
-              type: 'NUMBER',
-              description: 'Color harmony score between 1.0 and 10.0',
-            },
-            silhouette_proportions: {
-              type: 'NUMBER',
-              description: 'Silhouette and proportions score between 1.0 and 10.0',
-            },
-            coherence_styling: {
-              type: 'NUMBER',
-              description: 'Coherence and styling score between 1.0 and 10.0',
-            },
-            overall: {
-              type: 'NUMBER',
-              description: 'Overall score between 1.0 and 10.0',
-            },
-            summary: {
-              type: 'STRING',
-              description: '1-2 honest, non-mocking sentences about the look.',
-            },
-            improvement_tip: {
-              type: 'STRING',
-              description: 'Improvement tip tied to lowest-scoring category.',
-            },
-          },
-          required: ['rejected'],
-        },
       },
     };
 
@@ -388,16 +347,19 @@ serve(async (req: Request) => {
     console.log('[rate-outfit] Extracted text from Gemini:', rawText);
 
     // ── Parse Gemini JSON response ───────────────────────────────────────────
+    type CategoryData = {
+      score: number | null;
+      confidence: 'high' | 'medium' | 'low';
+    };
+
     type ParsedResult = {
+      ai_generated?: boolean;
       rejected?: boolean;
       reason?: string;
-      is_ai_generated?: boolean;
-      visibility?: 'full' | 'partial' | 'upper_only';
       style_archetype?: string;
-      color_harmony?: number | { score: number; comment?: string };
-      silhouette_proportions?: number | { score: number; comment?: string };
-      coherence_styling?: number | { score: number; comment?: string };
-      overall?: number;
+      color_harmony?: CategoryData | { score?: number | null; confidence?: string } | number;
+      silhouette_proportions?: CategoryData | { score?: number | null; confidence?: string } | number;
+      coherence_styling?: CategoryData | { score?: number | null; confidence?: string } | number;
       summary?: string;
       improvement_tip?: string;
     };
@@ -414,41 +376,73 @@ serve(async (req: Request) => {
       );
     }
 
-    // ── AI-generated gate: reject before publishing ──────────────────────────
-    if (result.rejected === true || result.is_ai_generated === true) {
-      console.warn('[rate-outfit] Image rejected as AI-generated:', result.reason || 'ai_generated');
+    // ── STEP 0 / Note 2: AI-generated gate (return HTTP 422) ──────────────────
+    if (result.ai_generated === true || result.rejected === true) {
+      console.warn('[rate-outfit] Image rejected as AI-generated:', result);
       return new Response(
         JSON.stringify({
           error: 'ai_generated',
-          message: 'This image appears to be AI-generated and cannot be submitted.',
+          message: 'This image appears to be AI-generated and cannot be submitted. Please upload a real photo of your outfit.',
           ai_generated_confidence: 'high',
         }),
         { status: 422, headers: { ...CORS_HEADERS, 'Content-Type': 'application/json' } },
       );
     }
 
-    // ── Edge Function safety net (do not trust model arithmetic) ─────────────
-    const VIS = ['full', 'partial', 'upper_only'];
-    const clamp = (n: number) => Math.min(10, Math.max(4.0, Number(n.toFixed(1))));
+    // ── computeScores(): Server scoring & confidence evaluation ──────────────
+    // 1. Drop low-confidence/null categories
+    // 2. Average the rest, clamp 1-10
+    // 3. Return 422 "photo_not_assessable" if fewer than 2 categories are scorable
+    // 4. REMOVED earlier "silhouette floor at 6.0" from computeScores()
     const r1 = (n: number) => Math.round(n * 10) / 10;
+    const clamp = (n: number) => Math.min(10.0, Math.max(1.0, r1(n)));
 
-    const extractNum = (val: unknown): number => {
-      if (typeof val === 'number' && !isNaN(val)) return val;
-      if (typeof val === 'object' && val !== null && 'score' in val) {
-        const s = Number((val as { score: unknown }).score);
-        return !isNaN(s) ? s : 6.0;
+    const parseCategory = (cat: unknown): { score: number | null; confidence: 'high' | 'medium' | 'low' } => {
+      if (typeof cat === 'object' && cat !== null) {
+        const c = cat as { score?: unknown; confidence?: string };
+        const rawScore = typeof c.score === 'number' && !isNaN(c.score) ? c.score : null;
+        const confidence = (c.confidence === 'high' || c.confidence === 'medium' || c.confidence === 'low')
+          ? c.confidence
+          : (rawScore !== null ? 'high' : 'low');
+
+        if (rawScore === null || confidence === 'low') {
+          return { score: null, confidence: 'low' };
+        }
+        return { score: clamp(rawScore), confidence };
       }
-      const parsed = Number(val);
-      return !isNaN(parsed) ? parsed : 6.0;
+      if (typeof cat === 'number' && !isNaN(cat)) {
+        return { score: clamp(cat), confidence: 'high' };
+      }
+      return { score: null, confidence: 'low' };
     };
 
-    const visibility = (result.visibility && VIS.includes(result.visibility)) ? result.visibility : 'full';
-    const color = clamp(extractNum(result.color_harmony));
-    const sil = clamp(extractNum(result.silhouette_proportions));
-    const coh = clamp(extractNum(result.coherence_styling));
+    const colorCat = parseCategory(result.color_harmony);
+    const silCat = parseCategory(result.silhouette_proportions);
+    const cohCat = parseCategory(result.coherence_styling);
 
-    // Recompute overall server-side with clamp
-    const overall = clamp(r1((color + sil + coh) / 3));
+    const scorableScores: number[] = [];
+    if (colorCat.score !== null) scorableScores.push(colorCat.score);
+    if (silCat.score !== null) scorableScores.push(silCat.score);
+    if (cohCat.score !== null) scorableScores.push(cohCat.score);
+
+    if (scorableScores.length < 2) {
+      console.warn('[rate-outfit] Photo not assessable: fewer than 2 scorable categories', {
+        colorCat,
+        silCat,
+        cohCat,
+      });
+      return new Response(
+        JSON.stringify({
+          error: 'photo_not_assessable',
+          message: 'This photo could not be reliably assessed. Please upload a clearer photo showing more of your outfit.',
+        }),
+        { status: 422, headers: { ...CORS_HEADERS, 'Content-Type': 'application/json' } },
+      );
+    }
+
+    // Average the scorable categories and clamp 1.0 - 10.0
+    const sum = scorableScores.reduce((acc, val) => acc + val, 0);
+    const overall = clamp(r1(sum / scorableScores.length));
 
     // ── Log this call to cooldown history ──────────────────────────────────
     console.log('[rate-outfit] Step: updating cooldown call history');
@@ -469,14 +463,14 @@ serve(async (req: Request) => {
 
     const finalResponse = {
       rejected: false,
-      visibility,
-      style_archetype: result.style_archetype || 'Classic Streetwear',
-      color_harmony: { score: color, comment: '' },
-      silhouette_proportions: { score: sil, comment: '' },
-      coherence_styling: { score: coh, comment: '' },
-      color_harmony_score: color,
-      silhouette_proportions_score: sil,
-      coherence_styling_score: coh,
+      ai_generated: false,
+      style_archetype: result.style_archetype || 'Casual Chic',
+      color_harmony: { score: colorCat.score, confidence: colorCat.confidence, comment: '' },
+      silhouette_proportions: { score: silCat.score, confidence: silCat.confidence, comment: '' },
+      coherence_styling: { score: cohCat.score, confidence: cohCat.confidence, comment: '' },
+      color_harmony_score: colorCat.score,
+      silhouette_proportions_score: silCat.score,
+      coherence_styling_score: cohCat.score,
       overall,
       summary: result.summary || '',
       improvement_tip: result.improvement_tip || '',
