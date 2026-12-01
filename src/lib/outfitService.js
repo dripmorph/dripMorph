@@ -146,13 +146,31 @@ export async function uploadAvatarImage(file, userId) {
  * Converts a File or Blob into base64 and mime type.
  * Returns { image_base64: string, mime_type: string }
  */
+const UNREADABLE_PHOTO_MESSAGE =
+  "We couldn't read this photo. Try a different photo or take a new screenshot of it.";
+
+async function fetchWithTimeout(url, options, timeoutMs, timeoutMessage, networkMessage) {
+  const controller = new AbortController();
+  const timerId = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...options, signal: controller.signal });
+  } catch (err) {
+    if (err?.name === 'AbortError') {
+      throw new Error(timeoutMessage);
+    }
+    throw new Error(networkMessage);
+  } finally {
+    clearTimeout(timerId);
+  }
+}
+
 export async function fileToBase64(file) {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
     reader.onload = () => {
       const dataUrl = reader.result;
       if (typeof dataUrl !== 'string') {
-        return reject(new Error('Failed to read image as base64 string'));
+        return reject(new Error(UNREADABLE_PHOTO_MESSAGE));
       }
       const parts = dataUrl.split('base64,');
       let mime = file.type || 'image/jpeg';
@@ -161,7 +179,7 @@ export async function fileToBase64(file) {
       }
       resolve({ image_base64: parts[1], mime_type: mime });
     };
-    reader.onerror = (err) => reject(err);
+    reader.onerror = () => reject(new Error(UNREADABLE_PHOTO_MESSAGE));
     reader.readAsDataURL(file);
   });
 }
@@ -176,51 +194,67 @@ export async function scaleAndConvertToBase64(file, maxDimension = 1024) {
     return fileToBase64(file);
   }
 
-  return new Promise((resolve) => {
-    const img = new Image();
-    const objectUrl = URL.createObjectURL(file);
+  return new Promise((resolve, reject) => {
+    let objectUrl;
+    try {
+      const img = new Image();
+      objectUrl = URL.createObjectURL(file);
 
-    img.onload = () => {
-      URL.revokeObjectURL(objectUrl);
-      const origW = img.naturalWidth || img.width;
-      const origH = img.naturalHeight || img.height;
+      img.onload = () => {
+        URL.revokeObjectURL(objectUrl);
+        try {
+          const origW = img.naturalWidth || img.width;
+          const origH = img.naturalHeight || img.height;
 
-      let targetW = origW;
-      let targetH = origH;
+          let targetW = origW;
+          let targetH = origH;
 
-      if (targetW > maxDimension || targetH > maxDimension) {
-        if (targetW >= targetH) {
-          targetH = Math.round((targetH * maxDimension) / targetW);
-          targetW = maxDimension;
-        } else {
-          targetW = Math.round((targetW * maxDimension) / targetH);
-          targetH = maxDimension;
+          if (targetW > maxDimension || targetH > maxDimension) {
+            if (targetW >= targetH) {
+              targetH = Math.round((targetH * maxDimension) / targetW);
+              targetW = maxDimension;
+            } else {
+              targetW = Math.round((targetW * maxDimension) / targetH);
+              targetH = maxDimension;
+            }
+          }
+
+          console.log(`[outfitService] Scaling full image for AI rating: ${targetW}x${targetH} (original: ${origW}x${origH}, aspect ratio preserved, no crop)`);
+
+          const canvas = document.createElement('canvas');
+          canvas.width = targetW;
+          canvas.height = targetH;
+          const ctx = canvas.getContext('2d');
+          if (!ctx) {
+            throw new Error('Canvas 2D context unavailable');
+          }
+          ctx.imageSmoothingEnabled = true;
+          ctx.imageSmoothingQuality = 'high';
+          ctx.drawImage(img, 0, 0, targetW, targetH);
+
+          const mimeType = 'image/jpeg';
+          const dataUrl = canvas.toDataURL(mimeType, 0.88);
+          const parts = dataUrl.split('base64,');
+          if (!parts[1]) {
+            throw new Error('Failed to encode canvas image');
+          }
+          resolve({ image_base64: parts[1], mime_type: mimeType });
+        } catch {
+          reject(new Error(UNREADABLE_PHOTO_MESSAGE));
         }
-      }
+      };
 
-      console.log(`[outfitService] Scaling full image for AI rating: ${targetW}x${targetH} (original: ${origW}x${origH}, aspect ratio preserved, no crop)`);
+      img.onerror = () => {
+        URL.revokeObjectURL(objectUrl);
+        console.warn('[outfitService] Image scaling fallback to raw fileToBase64');
+        fileToBase64(file).then(resolve).catch(reject);
+      };
 
-      const canvas = document.createElement('canvas');
-      canvas.width = targetW;
-      canvas.height = targetH;
-      const ctx = canvas.getContext('2d');
-      ctx.imageSmoothingEnabled = true;
-      ctx.imageSmoothingQuality = 'high';
-      ctx.drawImage(img, 0, 0, targetW, targetH);
-
-      const mimeType = 'image/jpeg';
-      const dataUrl = canvas.toDataURL(mimeType, 0.88);
-      const parts = dataUrl.split('base64,');
-      resolve({ image_base64: parts[1], mime_type: mimeType });
-    };
-
-    img.onerror = () => {
-      URL.revokeObjectURL(objectUrl);
-      console.warn('[outfitService] Image scaling fallback to raw fileToBase64');
-      fileToBase64(file).then(resolve);
-    };
-
-    img.src = objectUrl;
+      img.src = objectUrl;
+    } catch {
+      if (objectUrl) URL.revokeObjectURL(objectUrl);
+      reject(new Error(UNREADABLE_PHOTO_MESSAGE));
+    }
   });
 }
 
@@ -248,19 +282,20 @@ export async function moderateImage(imageInput) {
     throw new Error('Invalid image provided for moderation');
   }
 
-  let response;
-  try {
-    response = await fetch(`${FUNCTIONS_BASE}/moderate-image`, {
+  const response = await fetchWithTimeout(
+    `${FUNCTIONS_BASE}/moderate-image`,
+    {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
         Authorization: `Bearer ${token}`,
       },
       body: JSON.stringify(bodyPayload),
-    });
-  } catch {
-    throw new Error('Network error during content check. Please try again.');
-  }
+    },
+    30000,
+    'Content check timed out. Please try again.',
+    'Network error during content check. Please try again.',
+  );
 
   if (!response.ok) {
     const text = await response.text().catch(() => '');
@@ -409,19 +444,20 @@ export async function rateOutfit(imageInput, userId = null) {
     throw new Error('Invalid image provided for rating');
   }
 
-  let response;
-  try {
-    response = await fetch(`${FUNCTIONS_BASE}/rate-outfit`, {
+  const response = await fetchWithTimeout(
+    `${FUNCTIONS_BASE}/rate-outfit`,
+    {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
         Authorization: `Bearer ${token}`,
       },
       body: JSON.stringify(bodyPayload),
-    });
-  } catch {
-    throw new Error('Network error during rating. Please try again.');
-  }
+    },
+    30000,
+    'Rating timed out. Please try again.',
+    'Network error during rating. Please try again.',
+  );
 
   if (response.status === 429) {
     // Parse body to distinguish our own rate limit from a Gemini quota error
