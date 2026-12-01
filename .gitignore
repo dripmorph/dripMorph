@@ -17,6 +17,8 @@ build
 .env
 .env.local
 .env.*.local
+.env*
+!.env.example
 context/
 
 # Supabase local dev state
