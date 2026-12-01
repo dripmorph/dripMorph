@@ -477,9 +477,7 @@ serve(async (req: Request) => {
     };
 
     console.log(
-      '[rate-outfit] Success — visibility:',
-      visibility,
-      '| style_archetype:',
+      '[rate-outfit] Success — style_archetype:',
       finalResponse.style_archetype,
       '| overall score:',
       overall,
