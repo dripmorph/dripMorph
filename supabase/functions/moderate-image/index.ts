@@ -29,6 +29,42 @@ Return ONLY valid JSON in this exact format, no preamble:
   "reason": "string explaining why if false, empty string if true"
 }`;
 
+const RETRYABLE_STATUSES = new Set([429, 500, 503]);
+const BLOCKED_REASON_MESSAGE = "We couldn't verify this photo. Try a clearer full-outfit photo.";
+
+/**
+ * Calls the Gemini API with up to 3 attempts on network errors or HTTP 429/500/503.
+ * Does not retry on 400/401 or other non-retryable responses.
+ */
+async function callGeminiWithRetry(geminiUrl: string, requestPayload: Record<string, unknown>): Promise<Response> {
+  const MAX_RETRIES = 3;
+  for (let attempt = 1; attempt <= MAX_RETRIES; attempt++) {
+    try {
+      const response = await fetch(geminiUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(requestPayload),
+      });
+
+      if (RETRYABLE_STATUSES.has(response.status) && attempt < MAX_RETRIES) {
+        console.warn(`[moderate-image] Gemini HTTP ${response.status} on attempt ${attempt}. Retrying in ${attempt * 1500}ms...`);
+        await new Promise((resolve) => setTimeout(resolve, attempt * 1500));
+        continue;
+      }
+
+      return response;
+    } catch (err) {
+      if (attempt < MAX_RETRIES) {
+        console.warn(`[moderate-image] Gemini network error on attempt ${attempt}: ${err.message}. Retrying in ${attempt * 1500}ms...`);
+        await new Promise((resolve) => setTimeout(resolve, attempt * 1500));
+        continue;
+      }
+      throw err;
+    }
+  }
+  throw new Error('Exhausted Gemini retry attempts');
+}
+
 serve(async (req: Request) => {
   // Handle CORS preflight
   if (req.method === 'OPTIONS') {
@@ -158,75 +194,99 @@ serve(async (req: Request) => {
     console.log('[moderate-image] Step: calling Gemini API');
     const geminiUrl = `${GEMINI_ENDPOINT}?key=${GEMINI_API_KEY}`;
     console.log('[moderate-image] Gemini URL (key masked):', geminiUrl.replace(GEMINI_API_KEY!, 'REDACTED'));
-    let geminiResponse: Response;
-    try {
-      geminiResponse = await fetch(geminiUrl, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          system_instruction: {
-            parts: [{ text: MODERATION_SYSTEM_PROMPT }],
-          },
-          contents: [
+    const requestPayload = {
+      system_instruction: {
+        parts: [{ text: MODERATION_SYSTEM_PROMPT }],
+      },
+      contents: [
+        {
+          role: 'user',
+          parts: [
             {
-              role: 'user',
-              parts: [
-                {
-                  inline_data: {
-                    mime_type: imageMimeType,
-                    data: imageBase64,
-                  },
-                },
-                {
-                  text: 'Perform a content moderation check on this image.',
-                },
-              ],
+              inline_data: {
+                mime_type: imageMimeType,
+                data: imageBase64,
+              },
+            },
+            {
+              text: 'Perform a content moderation check on this image.',
             },
           ],
-          generationConfig: {
-            temperature: 0.0,
-            // thinkingBudget: 0 disables thinking mode, required for reliable JSON output on 2.5 Flash-Lite
-            thinkingConfig: { thinkingBudget: 0 },
-            responseMimeType: 'application/json',
-          },
-        }),
-      });
-    } catch (err) {
-      console.error('DETAILED ERROR:', err.message, err.stack);
-      return new Response(JSON.stringify({ error: `Failed to reach Gemini API: ${err.message}` }), {
-        status: 502,
-        headers: { ...CORS_HEADERS, 'Content-Type': 'application/json' },
-      });
-    }
+        },
+      ],
+      generationConfig: {
+        temperature: 0.0,
+        // thinkingBudget: 0 disables thinking mode, required for reliable JSON output on 2.5 Flash-Lite
+        thinkingConfig: { thinkingBudget: 0 },
+        responseMimeType: 'application/json',
+      },
+    };
 
-    console.log('[moderate-image] Gemini response status:', geminiResponse.status);
+    let result!: { is_appropriate: boolean; reason: string };
+    const MAX_PARSE_ATTEMPTS = 2;
 
-    if (!geminiResponse.ok) {
-      const errText = await geminiResponse.text();
-      console.error('[moderate-image] Gemini API error response:', geminiResponse.status, errText);
-      return new Response(
-        JSON.stringify({ error: `Gemini API error ${geminiResponse.status}: ${errText}` }),
-        { status: 502, headers: { ...CORS_HEADERS, 'Content-Type': 'application/json' } },
-      );
-    }
+    for (let parseAttempt = 1; parseAttempt <= MAX_PARSE_ATTEMPTS; parseAttempt++) {
+      let geminiResponse: Response;
+      try {
+        geminiResponse = await callGeminiWithRetry(geminiUrl, requestPayload);
+      } catch (err) {
+        console.error('[moderate-image] Failed to reach Gemini API:', err.message);
+        return new Response(
+          JSON.stringify({ error: 'Content moderation service unavailable. Please try again.' }),
+          { status: 502, headers: { ...CORS_HEADERS, 'Content-Type': 'application/json' } },
+        );
+      }
 
-    const geminiData = await geminiResponse.json();
-    console.log('[moderate-image] Gemini raw response:', JSON.stringify(geminiData));
+      console.log('[moderate-image] Gemini response status:', geminiResponse.status);
 
-    const rawText = geminiData?.candidates?.[0]?.content?.parts?.[0]?.text ?? '';
-    console.log('[moderate-image] Extracted text from Gemini:', rawText);
+      if (!geminiResponse.ok) {
+        const errText = await geminiResponse.text().catch(() => '(unreadable)');
+        console.error('[moderate-image] Gemini API error response:', geminiResponse.status, errText);
+        return new Response(
+          JSON.stringify({ error: 'Content moderation failed. Please try again.' }),
+          { status: 502, headers: { ...CORS_HEADERS, 'Content-Type': 'application/json' } },
+        );
+      }
 
-    // ── Parse Gemini JSON response ───────────────────────────────────────────
-    let result: { is_appropriate: boolean; reason: string };
-    try {
-      result = JSON.parse(rawText);
-    } catch (err) {
-      console.error('DETAILED ERROR:', err.message, err.stack);
-      console.error('[moderate-image] Raw text that failed to parse:', rawText);
-      return new Response(
-        JSON.stringify({ error: 'Failed to parse Gemini response as JSON', raw: rawText }),
-        { status: 502, headers: { ...CORS_HEADERS, 'Content-Type': 'application/json' } },
-      );
+      const geminiData = await geminiResponse.json();
+      const candidate = geminiData?.candidates?.[0];
+      const finishReason = candidate?.finishReason;
+      const blockReason = geminiData?.promptFeedback?.blockReason;
+
+      if (!candidate || finishReason === 'SAFETY' || Boolean(blockReason)) {
+        console.error('[moderate-image] Gemini response blocked or empty:', {
+          hasCandidate: Boolean(candidate),
+          finishReason: finishReason ?? null,
+          blockReason: blockReason ?? null,
+        });
+        return new Response(
+          JSON.stringify({ is_appropriate: false, reason: BLOCKED_REASON_MESSAGE }),
+          { status: 200, headers: { ...CORS_HEADERS, 'Content-Type': 'application/json' } },
+        );
+      }
+
+      const rawText = candidate?.content?.parts?.[0]?.text ?? '';
+      console.log('[moderate-image] Extracted text from Gemini:', rawText);
+
+      // ── Parse Gemini JSON response ─────────────────────────────────────────
+      try {
+        result = JSON.parse(rawText);
+        break;
+      } catch (err) {
+        console.error(
+          `[moderate-image] JSON parse error (attempt ${parseAttempt}/${MAX_PARSE_ATTEMPTS}):`,
+          err.message,
+          'finishReason:',
+          finishReason ?? null,
+        );
+        if (parseAttempt < MAX_PARSE_ATTEMPTS) {
+          continue;
+        }
+        return new Response(
+          JSON.stringify({ error: 'Content moderation returned an invalid response. Please try again.' }),
+          { status: 502, headers: { ...CORS_HEADERS, 'Content-Type': 'application/json' } },
+        );
+      }
     }
 
     console.log('[moderate-image] Success — result:', JSON.stringify(result));
